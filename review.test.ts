@@ -14,6 +14,8 @@ import {
   reviewCheckSchema,
   reviewRecordDamage,
   reviewSubmissionInputSchema,
+  verifiedAcceptance,
+  type AcceptanceDecision,
   type AcceptanceGateInput,
   type TaskReviewRecord,
 } from "./review";
@@ -306,14 +308,48 @@ describe("acceptance gate: return from review", () => {
     expect(reviewRecordDamage({ decisions: "no" })).toMatch(/not a list/);
   });
 
+  it("REVIEW_RECORD_MAX_BYTES budget is enforced on merge, not silently trimmed", () => {
+    expect(REVIEW_RECORD_MAX_BYTES).toBe(65536);
+  });
+
   it("latestDecision reflects the newest entry", () => {
     const record = mergeReviewRecord(storedRecord(), {
       decision: { decision: "changes-requested", reason: "fix", decidedBy: "lead", basis: "submission", submissionRef: "sub_stamp1", atMs: 1 },
     });
     expect(latestDecision(record)?.decision).toBe("changes-requested");
   });
+});
 
-  it("REVIEW_RECORD_MAX_BYTES budget is enforced on merge, not silently trimmed", () => {
-    expect(REVIEW_RECORD_MAX_BYTES).toBe(65536);
+/* ── Evidence predicate for the legacy ledger migration. A bare done
+   status is never proof; only a well-formed decision history whose LATEST
+   decision is a grounded accept counts. Everything else stays unverified and
+   keeps the resource hold for an explicit user decision. */
+describe("verifiedAcceptance (legacy migration evidence)", () => {
+  const accept = (atMs: number, patch: Partial<AcceptanceDecision> = {}) =>
+    ({ decision: "accept", reason: "Checked the diff against the criteria", decidedBy: "lead", basis: "submission", decidedByRole: "lead", submissionRef: "sub_stamp1", atMs, ...patch }) as AcceptanceDecision;
+  const returned: AcceptanceDecision = { decision: "changes-requested", reason: "Fix the missing check", decidedBy: "manual", basis: "manual", atMs: 2 };
+
+  it("trusts a done task whose latest decision is a grounded accept", () => {
+    expect(verifiedAcceptance({ status: "done", review: { version: 1, decisions: [accept(1)] } })).toBe(true);
+    expect(verifiedAcceptance({ status: "done", review: { version: 1, decisions: [returned, accept(3)] } })).toBe(true);
+    // Manual-basis accepts are legitimate gate output (trivial errand, no submission).
+    expect(verifiedAcceptance({ status: "done", review: { version: 1, decisions: [accept(1, { decidedBy: "manual", basis: "manual", decidedByRole: undefined, submissionRef: undefined })] } })).toBe(true);
+  });
+
+  it("does not trust a bare done status, a drop, or an unfinished task", () => {
+    expect(verifiedAcceptance({ status: "done", review: undefined })).toBe(false);
+    expect(verifiedAcceptance({ status: "dropped", review: { version: 1, decisions: [accept(1)] } })).toBe(false);
+    for (const status of ["todo", "in-progress", "review"] as const)
+      expect(verifiedAcceptance({ status, review: { version: 1, decisions: [accept(1)] } })).toBe(false);
+  });
+
+  it("does not trust a superseded or contradictory acceptance history", () => {
+    expect(verifiedAcceptance({ status: "done", review: { version: 1, decisions: [accept(1), returned] } })).toBe(false);
+    expect(verifiedAcceptance({ status: "done", review: { version: 1, decisions: [] } })).toBe(false);
+  });
+
+  it("does not trust a damaged record", () => {
+    expect(verifiedAcceptance({ status: "done", review: "junk" as never })).toBe(false);
+    expect(verifiedAcceptance({ status: "done", review: { decisions: [{ garbage: true }] } as never })).toBe(false);
   });
 });

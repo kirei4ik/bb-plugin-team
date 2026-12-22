@@ -28,6 +28,8 @@ interface ResourceState {
   seenFailures:string[];notices:string[];returns:Array<{taskId:TaskId;role:string;ref:string;atMs:number}>;
   decisions:Array<{atMs:number;reason:string;taskId:TaskId|null;policy:ResourcePolicy}>;
   blocked:string|null;blockedAtMs:number|null;
+  /** Gate-confirmed accepted task keys: their result is explicit, later technical admissions cannot re-hold them. */
+  accepted:string[];
 }
 export interface ResourceSummary {
   sinceMs:number;policy:ResourcePolicy;starts:number;remainingStarts:number;reportedTokens:number|null;
@@ -41,6 +43,8 @@ const digest=(value:unknown)=>createHash("sha256").update(JSON.stringify(value))
 const taskKey=(task:TaskId|null,role:string)=>task===null?`role:${role}`:`task:${task}`;
 const terminal=(attempt:ResourceAttempt)=>attempt.outcome!=="reserved"&&attempt.outcome!=="running";
 const safeText=(text:string)=>text.split("\n")[0]!.slice(0,700);
+/** v0.2.2 wrote this exact unresolvable hold on tasks whose result was already accepted. */
+export const UNKNOWN_HOLD_TEXT="Previous attempt outcome is unknown; inspect it before a concrete manual decision";
 const TYPES=["client/turn/requested","turn/started","turn/completed","thread/tokenUsage/updated","provider/modelFallback","provider/rateLimits/updated"] as const;
 
 export function confirmedQuota(f:PluginTurnFailedEvent):boolean {
@@ -52,7 +56,7 @@ export class ResourceControl {
   private db:ReturnType<BbPluginApi["storage"]["database"]>;
   private tail:Promise<unknown>=Promise.resolve();
   private enabledAt:number;
-  constructor(private bb:BbPluginApi,private resolve:(threadId:string)=>Promise<ResourceOwner|null>,private changed:(projectId:string)=>void,private now=Date.now) {
+  constructor(private bb:BbPluginApi,private resolve:(threadId:string)=>Promise<ResourceOwner|null>,private changed:(projectId:string)=>void,private now=Date.now,private confirmed:(owner:Pick<ResourceOwner,"projectId"|"team">)=>Promise<TaskId[]>=async()=>[]) {
     this.enabledAt=this.now();
     this.db=bb.storage.database();
     bb.storage.migrate(this.db,["CREATE TABLE IF NOT EXISTS team_resource_state (scope TEXT PRIMARY KEY, data TEXT NOT NULL)","CREATE TABLE IF NOT EXISTS team_resource_quota (id TEXT PRIMARY KEY, data TEXT NOT NULL)","CREATE TABLE IF NOT EXISTS team_resource_provider_pools (provider TEXT PRIMARY KEY, pools TEXT NOT NULL)"]);
@@ -60,7 +64,9 @@ export class ResourceControl {
   private scope(owner:Pick<ResourceOwner,"projectId"|"team">){return JSON.stringify([owner.projectId,owner.team]);}
   private load(owner:Pick<ResourceOwner,"projectId"|"team">):ResourceState {
     const row=this.db.prepare("SELECT data FROM team_resource_state WHERE scope=?").get(this.scope(owner)) as {data:string}|undefined;
-    return row?JSON.parse(row.data):{version:1,sinceMs:this.enabledAt,policy:{...DEFAULT_RESOURCE_POLICY},attempts:[],threads:{},holds:{},finished:[],quotas:[],pools:{},fallbacks:{},seenFailures:[],notices:[],returns:[],decisions:[],blocked:null,blockedAtMs:null};
+    const state:ResourceState=row?JSON.parse(row.data):{version:1,sinceMs:this.enabledAt,policy:{...DEFAULT_RESOURCE_POLICY},attempts:[],threads:{},holds:{},finished:[],quotas:[],pools:{},fallbacks:{},seenFailures:[],notices:[],returns:[],decisions:[],blocked:null,blockedAtMs:null,accepted:[]};
+    state.accepted??=[]; // states written before v0.2.3 have no accepted list
+    return state;
   }
   private save(owner:Pick<ResourceOwner,"projectId"|"team">,state:ResourceState){
     this.db.prepare("INSERT INTO team_resource_state(scope,data) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET data=excluded.data").run(this.scope(owner),JSON.stringify(state));
@@ -72,6 +78,35 @@ export class ResourceControl {
     return state.threads[id]={owner,cursor:0,lastUsage:null,reported:0,usageKnown:false,usagePartial:false,activeId:null,requestId:null,eventsAvailable:true};
   }
   private attempt(state:ResourceState,thread:TrackedThread){return state.attempts.find(a=>a.id===thread.activeId);}
+  /** True when the task's result was gate-confirmed (accepted done) and recorded in the ledger. */
+  private acceptedTask(state:ResourceState,taskId:TaskId|null):boolean{return taskId!==null&&state.accepted.includes(taskKey(taskId,""));}
+  /**
+   * Legacy self-heal: drop exactly the unresolvable "outcome is unknown" hold
+   * that v0.2.2 wrote on a gate-confirmed task. Failure/interrupted holds keep
+   * their pause-for-inspection semantics and are never released here; only an
+   * explicit manual decision clears them.
+   */
+  private releaseAcceptedHolds(state:ResourceState){for(const key of Object.keys(state.holds))if(state.accepted.includes(key)&&state.holds[key]===UNKNOWN_HOLD_TEXT)delete state.holds[key];}
+  /**
+   * Legacy migration, idempotent: v0.2.2 ledger rows close tasks without
+   * acceptance evidence (`finished` without `accepted`). The caller supplies
+   * tracker-verified done ids; only keys already closed in the ledger are
+   * merged, nothing is removed, and attempt history, counters and budgets are
+   * never touched. A tracker that is unavailable, contradicted or damaged
+   * yields nothing — the hold stays and needs an explicit user decision.
+   */
+  private async reconcileAccepted(state:ResourceState,owner:Pick<ResourceOwner,"projectId"|"team">,focus:TaskId|null=null){
+    const pending=(key:string)=>state.finished.includes(key)&&!state.accepted.includes(key);
+    // Only when the legacy gap can affect a live decision: a held closed task,
+    // or the admission's own closed-but-unconfirmed task turning unknown.
+    if(!Object.keys(state.holds).some(pending)&&!(focus!==null&&pending(taskKey(focus,""))))return;
+    try{
+      for(const taskId of await this.confirmed(owner)){
+        const key=taskKey(taskId,"");
+        if(pending(key))state.accepted.push(key);
+      }
+    }catch{ /* tracker unavailable: stay blocked; an explicit decision is required */ }
+  }
   private append(state:ResourceState,owner:ResourceOwner,id:string,key:string,provider:string,model:string|null,initiator:string):ResourceAttempt {
     const attempt:ResourceAttempt={id:randomUUID(),key,threadId:id,taskId:owner.taskId,role:owner.role,provider,model,initiator,requestId:null,atMs:this.now(),endedAtMs:null,outcome:"reserved",reason:null,tokens:null,queuedIds:[]};
     state.attempts.push(attempt);state.threads[id]!.activeId=attempt.id;return attempt;
@@ -79,6 +114,10 @@ export class ResourceControl {
   private finish(state:ResourceState,thread:TrackedThread,outcome:ResourceAttempt["outcome"],reason:string|null,atMs:number){
     const active=this.attempt(state,thread);if(!active||terminal(active))return;
     active.outcome=outcome;active.endedAtMs=atMs;active.reason=reason;
+    // An observed failure always pauses for a concrete decision — even on an
+    // accepted task: a series of provider errors must not burn the
+    // remaining team budget without inspection. Only the explicit manual
+    // decision clears it.
     if(outcome==="failed"||outcome==="interrupted")state.holds[taskKey(active.taskId,active.role)]=reason??outcome;
   }
   private pools(state:ResourceState,owner:ResourceOwner,rate:unknown):string[]{
@@ -181,6 +220,12 @@ export class ResourceControl {
     return this.serial(async()=>{
       const state=this.load(owner);const thread=this.track(state,ctx.thread.id,owner);await this.syncAll(state);
       const active=this.attempt(state,thread);
+      // Legacy migration: reconcile tracker-verified acceptance evidence
+      // exactly when the gap can affect this admission — a held closed task,
+      // or the bound closed task about to take an unknown outcome.
+      const focusTask=active&&!terminal(active)&&owner.taskId!==null?owner.taskId:null;
+      await this.reconcileAccepted(state,owner,focusTask);
+      this.releaseAcceptedHolds(state); // self-heal the v0.2.2 zombie hold
       const queued=ctx.queuedMessages.map(m=>m.id);
       if(ctx.thread.status==="error"&&active&&!terminal(active)){
         this.finish(state,thread,"failed","Failed session needs a concrete decision before retry",this.now());this.save(owner,state);
@@ -200,11 +245,25 @@ export class ResourceControl {
       if(reason){const changed=limit&&state.blocked!==limit;if(limit)this.block(state,limit);this.save(owner,state);if(changed)this.changed(owner.projectId);return {action:"wait",reason:`Team resources: ${reason}. Review the resource panel; active work is not interrupted.`};}
       if(reentry){this.save(owner,state);return {action:"proceed"};}
       if(active&&!terminal(active)){
-        if(ctx.thread.status==="idle"||ctx.thread.status==="error"){this.finish(state,thread,"unknown","Previous admission has no complete event; reserved cost is retained",this.now());state.holds[taskKey(owner.taskId,owner.role)]="Previous attempt outcome is unknown; inspect it before a concrete manual decision";this.save(owner,state);return {action:"wait",reason:state.holds[taskKey(owner.taskId,owner.role)]!};}
+        if(ctx.thread.status==="idle"||ctx.thread.status==="error"){
+          this.finish(state,thread,"unknown","Previous admission has no complete event; reserved cost is retained",this.now());
+          // A gate-confirmed task outcome is explicit: a later technical
+          // admission (handoff checkpoint, queue wake) must not turn into an
+          // unresolvable hold on the accepted package. The unknown outcome
+          // stays in the ledger; admission continues below.
+          if(!this.acceptedTask(state,owner.taskId)){
+            state.holds[taskKey(owner.taskId,owner.role)]=UNKNOWN_HOLD_TEXT;
+            this.save(owner,state);return {action:"wait",reason:UNKNOWN_HOLD_TEXT};
+          }
+          this.save(owner,state);
+        }
         else return {action:"wait",reason:"Team is waiting for the previous attempt's outcome"};
       }
       const previous=state.attempts.find(a=>a.key===key);
-      if(previous)return {action:"wait",reason:"This admission already completed; inspect its result before explicitly requesting another attempt"};
+      // An interrupted (unknown) admission on a gate-confirmed task is not a
+      // completed result; its re-dispatch may run again. Any other match is a
+      // duplicate of an admission that already ran.
+      if(previous&&!(previous.outcome==="unknown"&&this.acceptedTask(state,owner.taskId)))return {action:"wait",reason:"This admission already completed; inspect its result before explicitly requesting another attempt"};
       const attempt=this.append(state,owner,ctx.thread.id,key,ctx.requestedExecution.providerId,ctx.requestedExecution.model,ctx.initiator);
       attempt.queuedIds=queued;this.save(owner,state);this.changed(owner.projectId);return {action:"proceed"};
     });
@@ -215,23 +274,38 @@ export class ResourceControl {
     const owner=await this.resolve(threadId);if(!owner)return;
     await this.serial(async()=>{const s=this.load(owner);this.track(s,threadId,owner);await this.syncThread(s,threadId);const t=s.threads[threadId]!;this.finish(s,t,outcome,outcome==="completed"?null:"Failure requires a concrete next approach",this.now());this.save(owner,s);});
   }
-  async inspect(owner:Pick<ResourceOwner,"projectId"|"team">){return this.serial(async()=>{const s=this.load(owner);await this.syncAll(s);this.save(owner,s);const summary=this.summary(s);summary.blocked??=this.limit(s);return summary;});}
+  async inspect(owner:Pick<ResourceOwner,"projectId"|"team">){return this.serial(async()=>{const s=this.load(owner);await this.syncAll(s);await this.reconcileAccepted(s,owner);this.releaseAcceptedHolds(s);this.save(owner,s);const summary=this.summary(s);summary.blocked??=this.limit(s);return summary;});}
   async decide(owner:Pick<ResourceOwner,"projectId"|"team">,reason:string,policy?:ResourcePolicy,taskId?:TaskId,role?:string){
     if(!reason.trim())throw new Error("A concrete manual resource decision is required");
     return this.serial(async()=>{const s=this.load(owner);if(policy)s.policy=resourcePolicySchema.parse(policy);
       if(taskId!==undefined||role){delete s.holds[taskKey(taskId??null,role??"")];for(const f of Object.values(s.fallbacks))if(f.taskId===taskId&&(f.stage==="blocked"||f.stage==="error")){f.stage="error";f.manualReleased=true;}}
       const limit=this.limit(s);s.blocked=limit;s.blockedAtMs=limit?this.now():null;
-      s.decisions.push({atMs:this.now(),reason:taskId!==undefined?"Concrete task approach decision is recorded in the selected tracker":safeText(reason),taskId:taskId??null,policy:{...s.policy}});this.save(owner,s);return this.summary(s);
+      s.decisions.push({atMs:this.now(),reason:taskId!==undefined&&!this.acceptedTask(s,taskId??null)?"Concrete task approach decision is recorded in the selected tracker":safeText(reason),taskId:taskId??null,policy:{...s.policy}});this.save(owner,s);return this.summary(s);
     });
   }
   async returned(owner:Pick<ResourceOwner,"projectId"|"team">,taskId:TaskId,role:string,decision:unknown){await this.serial(async()=>{const s=this.load(owner);s.returns??=[];const ref=digest(decision);if(!s.returns.some(r=>r.ref===ref))s.returns.push({taskId,role,ref,atMs:this.now()});this.save(owner,s);});}
-  async finished(owner:Pick<ResourceOwner,"projectId"|"team">,taskId:TaskId,manualClosure=false){await this.serial(async()=>{
+  async finished(owner:Pick<ResourceOwner,"projectId"|"team">,taskId:TaskId,manualClosure=false,confirmed=false){await this.serial(async()=>{
     const s=this.load(owner),key=taskKey(taskId,"");
     // An automated drop/close must not turn an exhausted work item into a
     // fresh budget. Manual grounded acceptance is an explicit resource decision.
     const before=this.limit(s);if(before&&!manualClosure)this.block(s,before);
     if(!s.finished.includes(key))s.finished.push(key);delete s.holds[key];
+    // confirmed: the gate-verified done path (lead with matched submission or
+    // manual with grounds). Only that explicit result releases later holds.
+    if(confirmed&&!s.accepted.includes(key))s.accepted.push(key);
     if(manualClosure||!s.blocked)s.blocked=this.limit(s);this.save(owner,s);
+  });}
+  /**
+   * A reopened package is no longer a gate-confirmed result: its recorded
+   * acceptance evidence is dropped, so later unknown outcomes hold again
+   * exactly like on any unfinished task. Re-acceptance re-adds the key.
+   * Counters, attempt history, decisions, holds and budgets are untouched.
+   */
+  async reopened(owner:Pick<ResourceOwner,"projectId"|"team">,taskId:TaskId){await this.serial(async()=>{
+    const s=this.load(owner),key=taskKey(taskId,"");
+    const index=s.accepted.indexOf(key);
+    if(index>=0)s.accepted.splice(index,1);
+    this.save(owner,s);
   });}
   private quota(f:PluginTurnFailedEvent):boolean {return confirmedQuota(f);}
   async failed(f:PluginTurnFailedEvent,candidates:ExecutionFallbackSelection[]):Promise<ResourceFallback|null>{
@@ -243,6 +317,8 @@ export class ResourceControl {
       let a=s.attempts.find(a=>a.requestId===f.requestId)??this.attempt(s,thread);
       if(!a){const dto=await this.bb.sdk.threads.get({threadId:f.threadId});a=this.append(s,owner,f.threadId,`failed:${f.requestId}`,dto.providerId,null,"observed failure");}
       a.requestId=f.requestId;a.outcome="failed";a.endedAtMs=this.now();a.reason=safeText(f.errorInfo?.category??"unknown");
+      // An observed failure always requires a concrete decision; quota
+      // blocks additionally persist below regardless of task acceptance.
       s.holds[taskKey(owner.taskId,owner.role)]=a.reason;
       if(!this.quota(f)){this.save(owner,s);this.changed(owner.projectId);return null;}
       this.pools(s,owner,f.rateLimits);

@@ -54,6 +54,14 @@ interface Fixture {
   spawnCount: () => number;
   quota: (requestId?:string,inputAccepted?:boolean,uncovered?:boolean) => Promise<void>;
   resources: () => Promise<ResourceSummary>;
+  /** Panel-style task-scoped manual resource decision (RPC "resources"). */
+  resolveTask: (taskId: number | string, reason: string, role?: string) => Promise<unknown>;
+  /** Panel-style policy change with grounds (RPC "resources"). */
+  resolvePolicy: (reason: string, policy: ResourceSummary["policy"]) => Promise<ResourceSummary>;
+  /** Rewrite the ledger row in the exact v0.2.2 format: no `accepted` field. */
+  legacyLedger: () => Promise<void>;
+  /** Inject a crashed replacement: a fresh thread waiting on its held handoff prompt. */
+  injectReplacement: (id: string, prompt: string) => void;
   startAttempt: (id:string,key:string) => Promise<unknown>;
   writeAfterCheckpoint: () => Promise<void>;
   asCli: (args:string[],threadId:string) => Promise<{exitCode:number;stdout:string;stderr:string}>;
@@ -252,6 +260,19 @@ async function setup(opts: { spawnFailures?: number; fallbacks?:ExecutionFallbac
     return {
       spawnSelections,
       resources:()=>harness!.behavior.callRpc("resources",{projectId:"proj_flow",team:"main"}) as Promise<ResourceSummary>,
+      resolveTask:(taskId,reason,role="dev")=>harness!.behavior.callRpc("resources",{projectId:"proj_flow",team:"main",reason,taskId,role}),
+      resolvePolicy:(reason,policy)=>harness!.behavior.callRpc("resources",{projectId:"proj_flow",team:"main",reason,policy}) as Promise<ResourceSummary>,
+      legacyLedger:async()=>{
+        const db=fake.bb.storage.database();const scope=JSON.stringify(["proj_flow","main"]);
+        const row=db.prepare("SELECT data FROM team_resource_state WHERE scope=?").get(scope) as {data:string};
+        const state=JSON.parse(row.data) as Record<string,unknown>;
+        delete state.accepted; // the exact v0.2.2 row format
+        db.prepare("UPDATE team_resource_state SET data=? WHERE scope=?").run(JSON.stringify(state),scope);
+      },
+      injectReplacement:(id,prompt)=>{
+        threads.set(id,{id,parentThreadId:"thr_lead",archivedAt:null,status:"idle",metadata:{teamReplacement:true,teamReplacementRole:"dev",teamReplacementTeam:"main"}});
+        queued.set(id,[{type:"text",text:prompt,mentions:[]}]);
+      },
       quota:async(requestId="quota-1",inputAccepted=false,uncovered=false)=>{
         if(!quotaEvents.length){if(uncovered)quotaEvents.push({id:"older-work",threadId:"thr_dev",scope:"thread",seq:1,createdAt:Date.now(),type:"turn/completed",data:{status:"completed"}});quotaEvents.push({id:"refused-request",threadId:"thr_dev",scope:"thread",seq:2,createdAt:Date.now(),type:"client/turn/requested",data:{requestId}});}
         await harness!.behavior.emitThreadEvent("turn.failed",{threadId:"thr_dev",requestId,turnId:null,errorInfo:{category:"budget-exceeded",httpStatusCode:429,providerCode:"quota_exceeded"},inputAccepted,rateLimits:null,attemptNumber:1,originPluginId:"team"});},
@@ -1024,7 +1045,243 @@ describe("resource quota continuation and grounded acceptance (bbt-iwi.6)",()=>{
    const first=fx.spawnCalls();expect(first).toBe(scenario==="uncertain"?1:0);
    await fx.quota();await fx.emitIdle("thr_dev");expect(fx.spawnCalls()).toBe(first);
    if(scenario==="missing"){expect(state.fallbacks[0]?.reason).toContain("checkpoint_missing");expect((await fx.snapshotRole("dev")).executionState).toMatchObject({kind:"error",errorCode:"resource_hold"});}
-   if(scenario==="stale")expect(state.fallbacks[0]?.reason).toContain("checkpoint_stale");
-  }finally{await fx.dispose();}
- });
+    if(scenario==="stale")expect(state.fallbacks[0]?.reason).toContain("checkpoint_stale");
+   }finally{await fx.dispose();}
+  });
+});
+
+/* ── Regression: resource deadlock after a gate-confirmed acceptance (v0.2.2)
+   A real failure mode: a task was done and audited, an interrupted admission
+   left an unknown outcome, and the handoff checkpoint request stayed queued
+   under an unresolvable "Previous attempt outcome is unknown" hold on the
+   accepted task — the handoff could never finish. */
+describe("восстановление ресурсов после принятого пакета",()=>{
+  it("прерванный turn принятого lead-ом пакета не блокирует передачу: hold нет, замена и dispatch завершаются",async()=>{
+    const fx=await setup();try{
+      const first=(await fx.cli(["task","add","dev","First","--send"])) as {task:{id:number|string}};
+      const second=(await fx.cli(["task","add","dev","Second"])) as {task:{id:number|string}};
+      // Финальный turn исполнителя начался, но завершение не наблюдалось (прерывание/рестарт).
+      expect(await fx.startAttempt("thr_dev","final-work")).toMatchObject({action:"proceed"});
+      // Обоснованный отчёт и gate-подтверждённое принятие руководителем.
+      const report=await fx.asCli(["task","update",String(first.task.id),"--status","review","--review",JSON.stringify({result:"Done",artifacts:[],checks:[{what:"Fixture check",result:"ok"}],problems:[]})],"thr_dev");
+      expect(report.exitCode,report.stderr).toBe(0);
+      const listed=await fx.cli(["task","list","--all"]);
+      const submission=(listed.tasks as Array<{review:{submission:{id:string}}}>).find(t=>t.id===first.task.id)!.review.submission.id;
+      const accepted=await fx.asCli(["task","done",String(first.task.id),"--reason","Audited the report and the environment","--expected-submission",submission],"thr_lead");
+      expect(accepted.exitCode,accepted.stderr).toBe(0);
+      // Авто-продолжение просит checkpoint у остановленной сессии — и раньше
+      // это сообщение навсегда застревало под hold «outcome is unknown».
+      expect(fx.sent.some((x)=>x.threadId==="thr_dev"&&x.text.includes("bb team checkpoint"))).toBe(true);
+      const dispatch=await fx.startAttempt("thr_dev","save-checkpoint") as {action:string;reason?:string};
+      expect(dispatch).toEqual({action:"proceed"});
+      expect((await fx.resources()).holds).toEqual({});
+      // Агент сохраняет checkpoint — передача завершается одним спавном.
+      await fx.cli(["checkpoint",String(first.task.id),"--file","checkpoint.json"]);
+      const replacement=await fx.kv("active-session:proj_flow:main:dev");
+      expect(typeof replacement).toBe("string");expect(replacement).not.toBe("thr_dev");
+      expect(fx.spawnCalls()).toBe(1);expect(fx.archived("thr_dev")).toBe(true);
+      // Следующий ready пакет доставлен ровно один раз в новую сессию.
+      const list=(await fx.cli(["task","list"])) as {tasks:Array<{id:number|string;status:string}>};
+      expect(list.tasks.find(t=>t.id===second.task.id)!.status).toBe("in-progress");
+      expect(fx.sent.filter(x=>x.threadId===replacement&&x.text.includes("Work package #")&&x.text.includes("Second"))).toHaveLength(1);
+      expect(await fx.kv("auto-continue:proj_flow:main:dev")).toBeUndefined();
+    }finally{await fx.dispose();}
+  });
+  it("ручное разрешение по закрытой задаче не пишет changes-requested в принятую запись",async()=>{
+    const fx=await setup();try{
+      const first=(await fx.cli(["task","add","dev","First","--send"])) as {task:{id:number|string}};
+      await fx.startAttempt("thr_dev","final-work");
+      await fx.cli(["task","update",String(first.task.id),"--status","review"]);
+      await fx.cli(["task","done",String(first.task.id),"--reason","Manual acceptance of the fixture package"]);
+      // Панельное разрешение с taskId по закрытой задаче: раньше оно дописывало
+      // changes-requested в принятую задачу ради снятия технической блокировки.
+      await expect(fx.resolveTask(first.task.id,"I inspected the accepted result; releasing the technical hold")).resolves.not.toThrow();
+      const listed=await fx.cli(["task","list","--all"]) as {tasks:Array<{id:number|string;review?:{decisions?:Array<{decision:string}>}}|{id:number|string}>};
+      const task=(listed.tasks as Array<{id:number|string;review?:{decisions?:Array<{decision:string}>}}>).find(t=>t.id===first.task.id)!;
+      expect((task.review?.decisions??[]).map(d=>d.decision)).not.toContain("changes-requested");
+      expect((await fx.resources()).holds).toEqual({});
+    }finally{await fx.dispose();}
+  });
+  it("незавершённая замена сессии по-прежнему отказывает в освобождении попыток задачи",async()=>{
+    const fx=await setup();try{
+      const first=(await fx.cli(["task","add","dev","First","--send"])) as {task:{id:number|string}};
+      await fx.cli(["task","update",String(first.task.id),"--status","review"]);
+      await fx.cli(["task","done",String(first.task.id),"--reason","Manual acceptance of the fixture package"]);
+      // Незавершённый (зависший) интент замены: безопасность не ослаблена.
+      await fx.setKv("replacement:proj_flow:main:dev",{oldThreadId:"thr_dev",newThreadId:null,environmentId:"env_task",keep:false,stage:"spawning",delivery:"pending",reparented:0,resumed:false,startedAt:0});
+      await expect(fx.resolveTask(first.task.id,"release attempts while a switch is mid-flight")).rejects.toMatchObject({code:"conflict"});
+    }finally{await fx.dispose();}
+  });
+});
+
+/* ── Восстановление состояния legacy-ledger v0.2.2 (без поля accepted) с
+   прерванным turn, двумя удержанными диспетчеризациями и, в отдельных
+   сценариях, незавершённой передачей сессии или противоречивой историей
+   приёмки. */
+describe("восстановление из legacy-состояния v0.2.2",()=>{
+  /** Общий пролог: задача выполнена и принята lead-ом по gate, финальный turn
+      исполнителя прерван, ledger приведён к формату v0.2.2. */
+  const acceptedLegacy=async()=>{
+    const fx=await setup();
+    const first=(await fx.cli(["task","add","dev","First","--send"])) as {task:{id:number}};
+    await fx.cli(["task","add","dev","Second"]);
+    const report=await fx.asCli(["task","update","1","--status","review","--review",JSON.stringify({result:"Done",artifacts:[],checks:[{what:"Fixture check",result:"ok"}],problems:[]})],"thr_dev");
+    expect(report.exitCode,report.stderr).toBe(0);
+    expect(await fx.startAttempt("thr_dev","final-work")).toMatchObject({action:"proceed"}); // прерван, завершения нет
+    const listed=await fx.cli(["task","list","--all"]);
+    const submission=(listed.tasks as Array<{id:number;review:{submission:{id:string}}}>).find(t=>t.id===first.task.id)!.review.submission.id;
+    const accepted=await fx.asCli(["task","done","1","--reason","Audited the report and the environment","--expected-submission",submission],"thr_lead");
+    expect(accepted.exitCode,accepted.stderr).toBe(0);
+    expect(fx.sent.some(x=>x.threadId==="thr_dev"&&x.text.includes("bb team checkpoint"))).toBe(true);
+    expect(await fx.kv("auto-continue:proj_flow:main:dev")).toMatchObject({stage:"awaiting-checkpoint"});
+    await fx.legacyLedger();
+    return {fx,first};
+  };
+  it("полный сценарий: бюджет 14/20, обе диспетчеризации проходят, передача завершается одним спавном",async()=>{
+    const fx=await setup();try{
+      const first=(await fx.cli(["task","add","dev","First","--send"])) as {task:{id:number}};
+      await fx.cli(["task","add","dev","Second"]);
+      await fx.resolvePolicy("Fixture budget",{taskAttempts:8,teamStarts:20,tokens:null,minutes:null});
+      // 14/20 израсходовано до инцидента: 6 на задаче + 7 руководителя + прерванный финальный.
+      for(let i=0;i<6;i++){expect(await fx.startAttempt("thr_dev",`work-${i}`)).toMatchObject({action:"proceed"});await fx.emitIdle("thr_dev");}
+      for(let i=0;i<7;i++){expect(await fx.startAttempt("thr_lead",`coord-${i}`)).toMatchObject({action:"proceed"});await fx.emitIdle("thr_lead");}
+      const report=await fx.asCli(["task","update","1","--status","review","--review",JSON.stringify({result:"Done",artifacts:[],checks:[{what:"Fixture check",result:"ok"}],problems:[]})],"thr_dev");
+      expect(report.exitCode,report.stderr).toBe(0);
+      expect(await fx.startAttempt("thr_dev","final-work")).toMatchObject({action:"proceed"});
+      const listed=await fx.cli(["task","list","--all"]);
+      const submission=(listed.tasks as Array<{id:number;review:{submission:{id:string}}}>).find(t=>t.id===first.task.id)!.review.submission.id;
+      const accepted=await fx.asCli(["task","done","1","--reason","Audited the report and the environment","--expected-submission",submission],"thr_lead");
+      expect(accepted.exitCode,accepted.stderr).toBe(0);
+      expect(fx.sent.some(x=>x.threadId==="thr_dev"&&x.text.includes("bb team checkpoint"))).toBe(true);
+      await fx.legacyLedger();
+      // S1 (checkpoint): на v0.2.2 — вечный wait; теперь самоисцеление из трекера.
+      expect(await fx.startAttempt("thr_dev","save-checkpoint")).toMatchObject({action:"proceed"});
+      expect((await fx.resources()).holds).toEqual({});
+      // S2 диспетчеризируется, пока идёт S1-turn: штатное ожидание исхода, не hold.
+      fx.setStatus("thr_dev","active");
+      expect(await fx.startAttempt("thr_dev","next-assignment-S2")).toMatchObject({action:"wait",reason:expect.stringContaining("waiting for the previous attempt")});
+      fx.setStatus("thr_dev","idle");
+      // Агент сохраняет checkpoint; передача завершается ровно одним спавном.
+      await fx.cli(["checkpoint","1","--file","checkpoint.json"]);
+      const replacement=await fx.kv("active-session:proj_flow:main:dev");
+      expect(typeof replacement).toBe("string");expect(replacement).not.toBe("thr_dev");
+      expect(fx.spawnCalls()).toBe(1);
+      expect(fx.archived("thr_dev")).toBe(true);
+      // S2 (следующий пакет) доставлен в новую сессию ровно один раз.
+      expect(fx.sent.filter(x=>x.threadId===replacement&&x.text.includes("Work package #")&&x.text.includes("Second"))).toHaveLength(1);
+      // Принятая задача не выполняется повторно.
+      expect(fx.sent.some(x=>x.threadId===replacement&&x.text.includes("already accepted or cancelled"))).toBe(true);
+      // Бюджет: миграция ничего не сбросила; восстановление списало ровно один слот (15/20).
+      const summary=await fx.resources();
+      expect(summary.starts).toBe(15);expect(summary.remainingStarts).toBe(5);
+      // Запись приёмки не искажена.
+      const done=await fx.cli(["task","list","--all"]) as {tasks:Array<{id:number;status:string;review?:{decisions?:Array<{decision:string}>}}>};
+      const row=done.tasks.find(t=>t.id===first.task.id)!;
+      expect(row.status).toBe("done");
+      expect((row.review?.decisions??[]).map(d=>d.decision)).not.toContain("changes-requested");
+    }finally{await fx.dispose();}
+  });
+  it("незавершённый replacement: конфликт сохранён, авто-отмены нет; штатные dry-run, abort и повторный replace безопасны",async()=>{
+    const {fx}=await acceptedLegacy();try{
+      // Краш после спавна, до переключения: свежий тред ждёт свой удержанный handoff-prompt.
+      fx.injectReplacement("thr_stuck","[team] held handoff prompt of the crashed switch");
+      await fx.setKv("replacement:proj_flow:main:dev",{oldThreadId:"thr_dev",newThreadId:"thr_stuck",environmentId:"env_task",keep:false,stage:"spawning",delivery:"pending",reparented:0,resumed:false,startedAt:0});
+      // Безопасность: освобождение попыток задачи при незавершённой замене по-прежнему отказывает.
+      await expect(fx.resolveTask(1,"release attempts during a switch")).rejects.toMatchObject({code:"conflict"});
+      // Диспетчеризация checkpoint всё равно самоисцеляется.
+      expect(await fx.startAttempt("thr_dev","save-checkpoint")).toMatchObject({action:"proceed"});
+      // Автоматической отмены неоднозначного интента нет: триггер фиксирует явную ошибку.
+      await fx.emitIdle("thr_dev");
+      expect(await fx.kv("replacement:proj_flow:main:dev")).toMatchObject({stage:"spawning"});
+      expect(fx.spawnCalls()).toBe(0);
+      expect(await fx.kv("auto-continue:proj_flow:main:dev")).toMatchObject({stage:"failed",errorCode:"replacement_unfinished"});
+      // Штатный путь: dry-run показывает план, затем осознанный abort сохраняет оригинальную сессию.
+      const plan=await fx.cli(["replace","dev","--dry-run"]);
+      expect(plan).toMatchObject({replacement:{stage:"spawning",newThreadId:"thr_stuck"}});
+      const aborted=await fx.cli(["replace","dev","--abort"]);
+      expect(aborted).toMatchObject({aborted:true});
+      expect(await fx.kv("replacement:proj_flow:main:dev")).toBeUndefined();
+      expect(fx.archived("thr_stuck")).toBe(true);
+      expect(fx.archived("thr_dev")).toBe(false);
+      // Агент сохранил checkpoint; ручной replace завершает передачу единственным спавном.
+      await fx.cli(["checkpoint","1","--file","checkpoint.json"]);
+      await fx.cli(["replace","dev"]);
+      expect(fx.spawnCalls()).toBe(1);
+      const replacement=await fx.kv("active-session:proj_flow:main:dev");
+      expect(typeof replacement).toBe("string");expect(replacement).not.toBe("thr_dev");
+      expect(fx.archived("thr_dev")).toBe(true);
+      // Ни двойного спавна, ни повторной доставки S2, ни потери checkpoint, ни повторного выполнения принятой задачи.
+      expect(fx.sent.filter(x=>x.threadId===replacement&&x.text.includes("Work package #")&&x.text.includes("Second"))).toHaveLength(1);
+      expect(await fx.kv("checkpoint-ref:proj_flow:main:dev")).toMatchObject({taskId:1});
+      expect(fx.sent.some(x=>x.threadId===replacement&&x.text.includes("already accepted or cancelled"))).toBe(true);
+    }finally{await fx.dispose();}
+  });
+  it("недоступный трекер: блокировка сохраняется, после восстановления трекера — самоисцеление",async()=>{
+    const {fx}=await acceptedLegacy();try{
+      // Разрушаем хранилище задач: сверка с трекером невозможна, доказательств нет.
+      const original=await fx.kv("tasks:proj_flow:main");
+      await fx.setKv("tasks:proj_flow:main","corrupted-store" as never);
+      expect(await fx.startAttempt("thr_dev","save-checkpoint")).toMatchObject({action:"wait"});
+      expect((await fx.resources()).holds).toMatchObject({"task:1":expect.stringContaining("outcome is unknown")});
+      // Трекер восстановлен: та же диспетчеризация самоисцеляется без ручных шагов.
+      await fx.setKv("tasks:proj_flow:main",original as never);
+      expect(await fx.startAttempt("thr_dev","save-checkpoint")).toMatchObject({action:"proceed"});
+      expect((await fx.resources()).holds).toEqual({});
+    }finally{await fx.dispose();}
+  });
+  it("противоречивая история приёмки не доверяется; исправление — повторная обоснованная приёмка",async()=>{
+    const {fx}=await acceptedLegacy();try{
+      // v0.2.2 мог дописать changes-requested в принятую задачу через панель ресурсов.
+      type TaskRow={id:number;review?:{decisions:Array<Record<string,unknown>>}};
+      const store=await fx.kv("tasks:proj_flow:main") as {tasks:TaskRow[]};
+      const task=store.tasks.find(t=>t.id===1)!;
+      task.review!.decisions.push({decision:"changes-requested",reason:"stamped by the old resources RPC",decidedBy:"manual",basis:"manual",atMs:Date.now()});
+      await fx.setKv("tasks:proj_flow:main",store);
+      expect(await fx.startAttempt("thr_dev","save-checkpoint")).toMatchObject({action:"wait"});
+      expect((await fx.resources()).holds).toMatchObject({"task:1":expect.stringContaining("outcome is unknown")});
+      // Осознанное исправление: повторная gate-обоснованная приёмка делает accept последним решением.
+      const listed=await fx.cli(["task","list","--all"]);
+      const submission=(listed.tasks as Array<{id:number;review:{submission:{id:string}}}>).find(t=>t.id===1)!.review.submission.id;
+      const re=await fx.asCli(["task","done","1","--reason","Re-confirmed after inspecting the polluted history","--expected-submission",submission],"thr_lead");
+      expect(re.exitCode,re.stderr).toBe(0);
+      expect(await fx.startAttempt("thr_dev","save-checkpoint")).toMatchObject({action:"proceed"});
+      expect((await fx.resources()).holds).toEqual({});
+    }finally{await fx.dispose();}
+  });
+});
+
+/* ── Повторное открытие принятой задачи (done → review) снимает
+   accepted-освобождение; повторная приёмка восстанавливает его. */
+describe("повторное открытие принятой задачи",()=>{
+  it("done → review: unknown-исход снова блокирует, повторная приёмка освобождает",async()=>{
+    const fx=await setup();try{
+      const first=(await fx.cli(["task","add","dev","First","--send"])) as {task:{id:number}};
+      const report=await fx.asCli(["task","update","1","--status","review","--review",JSON.stringify({result:"Done",artifacts:[],checks:[{what:"Fixture check",result:"ok"}],problems:[]})],"thr_dev");
+      expect(report.exitCode,report.stderr).toBe(0);
+      // Финальный turn исполнителя прерван; задача принята lead-ом по gate.
+      expect(await fx.startAttempt("thr_dev","final-work")).toMatchObject({action:"proceed"});
+      const listed=await fx.cli(["task","list","--all"]);
+      const submission=(listed.tasks as Array<{id:number;review:{submission:{id:string}}}>).find(t=>t.id===first.task.id)!.review.submission.id;
+      const accepted=await fx.asCli(["task","done","1","--reason","Audited the report and the environment","--expected-submission",submission],"thr_lead");
+      expect(accepted.exitCode,accepted.stderr).toBe(0);
+      // Пока задача принята: unknown-исход технического допуска не блокирует.
+      expect(await fx.startAttempt("thr_dev","handoff-msg")).toMatchObject({action:"proceed"});
+      await fx.emitIdle("thr_dev");
+      const before=await fx.resources();
+      // Повторное открытие (done → review): освобождение снимается, счётчики не меняются.
+      const reopened=await fx.cli(["task","update","1","--status","review"]);
+      expect(reopened).toBeTruthy();
+      const afterReopen=await fx.resources();
+      expect(afterReopen.starts).toBe(before.starts); // сам факт открытия ничего не списывает
+      // Новый незавершённый допуск по переоткрытой задаче снова ставит hold.
+      expect(await fx.startAttempt("thr_dev","rework-turn")).toMatchObject({action:"proceed"});
+      expect(await fx.startAttempt("thr_dev","after-reopen")).toMatchObject({action:"wait",reason:expect.stringContaining("outcome is unknown")});
+      expect((await fx.resources()).holds).toMatchObject({"task:1":expect.stringContaining("outcome is unknown")});
+      // Повторная gate-обоснованная приёмка восстанавливает освобождение.
+      const re=await fx.asCli(["task","done","1","--reason","Re-accepted after inspecting the reopened work","--expected-submission",submission],"thr_lead");
+      expect(re.exitCode,re.stderr).toBe(0);
+      expect(await fx.startAttempt("thr_dev","after-reaccept")).toMatchObject({action:"proceed"});
+      expect((await fx.resources()).holds).toEqual({});
+    }finally{await fx.dispose();}
+  });
 });

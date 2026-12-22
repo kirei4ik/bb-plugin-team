@@ -91,7 +91,7 @@ import {
 import { strings, type Strings } from "./strings";
 import { createTaskTracker, isTrackerAbsentError } from "./tracker";
 import { captureCheckpoint, verifyCheckpoint, workCheckpointSchema } from "./checkpoint";
-import { acceptanceGate, latestDecision, type AcceptanceCaller, type AcceptanceDecision } from "./review";
+import { acceptanceGate, latestDecision, verifiedAcceptance, type AcceptanceCaller, type AcceptanceDecision } from "./review";
 import { replaceSession, readReplacementIntent, isPreparedReplacement, activeSessionKey, type ReplacementIntent, type ReplacementResult } from "./sessions";
 import {
   TaskError,
@@ -885,7 +885,18 @@ export default async function plugin(bb: BbPluginApi) {
     if(first.environmentId)hostId=(await bb.sdk.environments.get({environmentId:first.environmentId})).hostId;
     return {projectId:first.projectId,team:mark.team,role:mark.role,taskId:bound??null,ownerThreadId,hostId};
   };
-  const resources=new ResourceControl(bb,resourceOwner,publishChange);
+  /**
+   * Legacy migration evidence: done tasks whose acceptance is proven by
+   * the append-only decision history (verifiedAcceptance). Unavailable,
+   * contradictory or damaged tracker data yields nothing — the resource
+   * ledger then keeps its hold until an explicit user decision.
+   */
+  const confirmedAccepted=async(owner:Pick<ResourceOwner,"projectId"|"team">):Promise<TaskId[]>=>{
+    const {t}=await loadLang();const scope=await scopeFor(owner.projectId,owner.team,t);
+    const {tasks}=await readTasks(scope);
+    return tasks.filter(task=>verifiedAcceptance(task)).map(task=>task.id);
+  };
+  const resources=new ResourceControl(bb,resourceOwner,publishChange,Date.now,confirmedAccepted);
 
   bb.experimental_hooks.on("message.dispatch", async (ctx) => {
     const meta = await bb.sdk.threads.getPluginMetadata({threadId:ctx.thread.id}) as Record<string,unknown>;
@@ -1264,6 +1275,11 @@ export default async function plugin(bb: BbPluginApi) {
         }
       })();
       publishChange(scope.projectId);
+      // A reopened package (done → any other status) loses its recorded
+      // acceptance evidence: later unknown outcomes hold again exactly like
+      // on any unfinished task. Re-acceptance re-adds it through finished().
+      if (previous.status === "done" && patch.status !== undefined && patch.status !== "done")
+        await resources.reopened(scope, id);
       const {rows, lead} = await teamContext(scope, t);
       if (patch.status === "review" || previous.status === "in-progress" || previous.status === "review") {
         const target=rows.get(previous.role)?.[0];
@@ -1294,7 +1310,9 @@ export default async function plugin(bb: BbPluginApi) {
       const closingOpenTask = (patch.status === "done" || patch.status === "dropped")
         && (previous.status === "todo" || previous.status === "in-progress" || previous.status === "review");
       if (closingOpenTask) {
-        await resources.finished(scope,id,caller==="manual"&&!!patch.acceptReason?.trim());
+        // confirmed: a gate-verified acceptance (done), never a drop — the
+        // resource ledger can later distinguish an explicit result from a cancel.
+        await resources.finished(scope,id,caller==="manual"&&!!patch.acceptReason?.trim(),patch.status==="done");
         await dispatchNextPackage(scope, result.task.role, t);
         // Acceptance auto-continue (bbt-er6.4): arm the durable request for the
         // consumed executor session, then wake requests of other roles — a
@@ -2914,7 +2932,10 @@ export default async function plugin(bb: BbPluginApi) {
         const task=(await readTasks(scope)).tasks.find(t=>t.id===taskId);if(!task)throw new experimental_PluginRpcRefusal({code:"not_found",message:"Task missing"});
         const intent=await readReplacementIntent(bb,scope.projectId,scope.team,task.role);
         if(intent&&intent.stage!=="complete")throw new experimental_PluginRpcRefusal({code:"conflict",message:"Resolve the unfinished replacement before releasing attempts"});
-        await tracker.review(scope,taskId,{decision:{decision:"changes-requested",reason,decidedBy:"manual",basis:"manual",atMs:Date.now()}});
+        // A closed package never gets a changes-requested decision just to lift
+        // a technical hold: done is a gate-confirmed result, dropped is a
+        // cancel. The concrete manual decision is recorded in the ledger.
+        if(task.status!=="done"&&task.status!=="dropped")await tracker.review(scope,taskId,{decision:{decision:"changes-requested",reason,decidedBy:"manual",basis:"manual",atMs:Date.now()}});
       }
       const result=await resources.decide(scope,reason,policy,taskId,role);publishChange(projectId);
       await bb.experimental_hooks.recheck("message.dispatch");return withResourceResults(result,(await readTasks(scope)).tasks);

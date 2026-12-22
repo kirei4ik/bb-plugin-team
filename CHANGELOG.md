@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+- Fix resource deadlock after a gate-confirmed acceptance: an interrupted or
+  unobserved admission on an already accepted task no longer creates an
+  unresolvable "outcome is unknown" hold, so the session handoff checkpoint
+  request is delivered and the auto-continue completes without manual steps.
+  Attempt history, budgets, limits and returns are untouched; genuinely unknown
+  results on unfinished tasks still hold as strictly as before. Manual resource
+  resolution no longer stamps changes-requested onto closed (done/dropped)
+  packages; unfinished replacement intents still refuse to release attempts.
+- Legacy v0.2.2 ledgers (closed tasks without acceptance evidence) reconcile
+  idempotently from the tracker: only a well-formed decision history whose
+  latest decision is a grounded accept counts as proof; drops, bare done
+  statuses, contradictory or damaged records, and an unavailable tracker keep
+  the hold until an explicit user decision. Nothing is rewritten or reset.
+- Observed provider failures (including non-quota 503/overloaded) always pause
+  for a concrete manual decision — a series of transient errors can no longer
+  burn the remaining team budget without inspection, accepted task or not.
+  Confirmed quota blocks and fallback machinery are unchanged.
+- A reopened package (done → todo/in-progress/review/dropped) loses its recorded
+  acceptance evidence: later unknown outcomes hold again exactly like on any
+  unfinished task, and a re-acceptance restores the exemption. Counters,
+  attempt history and decisions are untouched.
+
 ## 0.2.2 — 2026-11-13
 
 - Project-wide tracker selection: Beads by default, built-in tracker retained.

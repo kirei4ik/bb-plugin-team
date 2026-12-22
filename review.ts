@@ -21,7 +21,7 @@
 //   grounds.
 
 import { z } from "zod";
-import type { TaskStatus } from "./snapshot";
+import type { TaskStatus, TeamTask } from "./snapshot";
 
 /* ──────────────────────── Schemas ──────────────────────── */
 
@@ -197,6 +197,27 @@ export function latestDecision(
   record: TaskReviewRecord | undefined,
 ): AcceptanceDecision | null {
   return record?.decisions.at(-1) ?? null;
+}
+
+/**
+ * Legacy-ledger migration evidence: is a closed task's acceptance proven
+ * by the append-only decision history? A bare `done` status is NEVER enough —
+ * only a well-formed review record whose LATEST decision is a grounded accept
+ * counts. A superseded accept (later changes-requested), a missing, damaged or
+ * contradictory record, a drop, or any non-done status stays unverified: the
+ * caller must keep the hold and require an explicit user decision.
+ */
+export function verifiedAcceptance(
+  task: Pick<TeamTask, "status" | "review">,
+): boolean {
+  if (task.status !== "done") return false;
+  const record = task.review;
+  if (record === undefined || record === null) return false;
+  if (reviewRecordDamage(record) !== null) return false;
+  const normalized = normalizeReviewRecord(record);
+  if (!normalized || normalized.decisions.length === 0) return false;
+  const latest = latestDecision(normalized);
+  return latest !== null && latest.decision === "accept";
 }
 
 /**
